@@ -36,6 +36,7 @@ import concurrent.futures
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -253,14 +254,53 @@ class Tools:
     resampler: str = "soxr"    # soxr | swr
 
 
-def run(cmd, **kw):
-    return subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **kw,
-    )
+# Separate process group: otherwise Ctrl-C in the terminal also reaches ffmpeg
+# and flac and takes down the files that are meant to be finished.
+OWN_GROUP = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+             if os.name == "nt" else {"start_new_session": True})
+ACTIVE = set()
+ABORT = threading.Event()
+
+
+class Aborted(Exception):
+    """Second Ctrl-C: discard the file in flight."""
+
+
+def terminate(p):
+    """Terminate p and its children, in case ffmpeg is a wrapper script."""
+    if p.poll() is None:
+        try:
+            if os.name == "nt":
+                p.terminate()
+            else:
+                os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def run(cmd):
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, **OWN_GROUP) as p:
+        ACTIVE.add(p)
+        try:
+            if ABORT.is_set():
+                terminate(p)
+            out, err = p.communicate()
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            ACTIVE.discard(p)
+    if ABORT.is_set():
+        raise Aborted
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def abort_running():
+    """Terminates running tools; run() then raises Aborted in the workers."""
+    ABORT.set()
+    for p in list(ACTIVE):
+        terminate(p)
 
 
 def locate_tools(args) -> Tools:
@@ -617,6 +657,8 @@ def convert_one(src: Path, tools: Tools, args) -> Result:
             extra.append(f"backup {bak.name}")
         return Result(src, "converted", plan + (" | " + ", ".join(extra) if extra else ""))
 
+    except Aborted:
+        return Result(src, "aborted", "aborted, original untouched")
     except FlacError as e:
         return Result(src, "error", str(e))
     except Exception as e:
@@ -837,9 +879,18 @@ def convert_all(files, missing, tools: Tools, args) -> int:
         interrupted = True
         STOP.set()
         print("\nInterrupt requested - files already in flight will be "
-              "finished, then the run stops.", file=sys.stderr)
+              "finished, then the run stops. Ctrl-C again aborts them at once.",
+              file=sys.stderr)
     finally:
-        ex.shutdown(wait=True)
+        while True:
+            try:
+                ex.shutdown(wait=True)
+                break
+            except KeyboardInterrupt:
+                interrupted = True
+                STOP.set()
+                abort_running()
+                print("\nAborting files in flight, their originals stay untouched.", file=sys.stderr)
 
     # After an interrupt, files that finished while waiting are still missing.
     # Counting is done from the futures themselves at the end, so a Ctrl-C at

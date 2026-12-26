@@ -12,10 +12,12 @@ import io
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -75,6 +77,7 @@ class Checks:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.addCleanup(self.m.STOP.clear)
+        self.addCleanup(self.m.ABORT.clear)
         self.dir = Path(tmp.name)
         self.original = FIXTURES["quiet"]
         self.src = self.put("a.flac")
@@ -387,10 +390,10 @@ class Checks:
     def test_failed_measurement_does_not_convert_unguarded(self):
         run = self.m.run
 
-        def wrapped(cmd, **kw):
-            if any("astats" in c for c in cmd):         # z. B. durch Strg-C
+        def wrapped(cmd):
+            if any("astats" in c for c in cmd):
                 return subprocess.CompletedProcess(cmd, 255, b"", b"")
-            return run(cmd, **kw)
+            return run(cmd)
         with mock.patch.object(self.m, "run", wrapped):
             self.assertEqual(self.convert().status, "error")
         self.assertUntouched()
@@ -456,6 +459,53 @@ class Checks:
         text = log.read_text(encoding="utf-8")
         for p in done:
             self.assertEqual(text.count(f"{p} - "), 1)
+
+    def ctrl_c(self, times, delay):
+        """SIGINT an die ganze Prozessgruppe, wie Strg-C im Terminal, waehrend
+        die Pegelmessung der ersten Datei laeuft. -> (Exitcode, Ausgabe)"""
+        self.put("b.flac")
+        # Als Hintergrundjob gestartet ist SIGINT ignoriert, und das erbt p.
+        old = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, old)
+        with tempfile.TemporaryDirectory() as d:
+            started, ffmpeg = Path(d) / "started", Path(d) / "ffmpeg"
+            ffmpeg.write_text(
+                f'#!/bin/sh\ncase "$*" in *astats*) : > "{started}"; '
+                f'sleep {delay};; esac\nexec "{FFMPEG}" "$@"\n')
+            ffmpeg.chmod(0o755)
+            p = subprocess.Popen(
+                [sys.executable, str(self.script), "-y", "-j", "1", "--fast",
+                 "--resampler", "swr", "--ffmpeg", str(ffmpeg), str(self.dir)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True)
+            self.addCleanup(p.kill)
+            end = time.monotonic() + 30
+            while not started.exists() and time.monotonic() < end:
+                time.sleep(0.02)
+            for _ in range(times):
+                time.sleep(0.3)
+                os.killpg(p.pid, signal.SIGINT)
+            out = p.communicate(timeout=30)[0].decode()
+        self.assertNotIn("Traceback", out)
+        return p.returncode, out
+
+    @unittest.skipIf(os.name == "nt", "braucht POSIX-Prozessgruppen")
+    def test_ctrl_c_finishes_the_file_in_flight(self):
+        code, out = self.ctrl_c(1, delay=1)
+        self.assertEqual(code, 130, out)
+        self.assertConverted()
+        self.assertRegex(out, r"(Konvertiert|Converted): 1\b")
+        self.assertRegex(out, r"(Abgebrochen|Aborted): 1\b")
+        self.assertEqual(self.names(), ["a.flac", "a.flac.bak", "b.flac"])
+
+    @unittest.skipIf(os.name == "nt", "braucht POSIX-Prozessgruppen")
+    def test_second_ctrl_c_aborts_and_keeps_the_original(self):
+        start = time.monotonic()
+        code, out = self.ctrl_c(2, delay=20)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(code, 130, out)
+        self.assertRegex(out, r"(Abgebrochen|Aborted): 2\b")
+        self.assertUntouched(["a.flac", "b.flac"])
 
     # -- F14 -------------------------------------------------------------------
 

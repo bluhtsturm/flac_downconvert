@@ -100,6 +100,8 @@ Ein zweiter Lauf über denselben Ordner ist gefahrlos: alles bereits Konvertiert
 
 **Exit-Codes:** `0` alles gut · `1` mindestens ein Fehler, ein nicht vorhandener Eingabepfad oder Abbruch an der Rückfrage · `2` ungültige Optionen · `130` mit Strg-C abgebrochen.
 
+**Strg-C:** Einmal gedrückt, werden laufende Dateien noch fertig konvertiert und keine neuen begonnen. Im Standardmodus kann das einige Minuten dauern. Ein zweites Strg-C bricht die laufenden Dateien sofort ab; ihre Originale bleiben unberührt.
+
 ## Wenn etwas schiefgeht
 
 Die Sicherungen aufräumen, sobald du zufrieden bist:
@@ -242,6 +244,8 @@ Running it twice over the same folder is safe: anything already converted is rep
 | `--ffmpeg PATH`, `--flac PATH` | point at specific binaries |
 
 **Exit codes:** `0` all good · `1` at least one error, a missing input path, or declined at the prompt · `2` invalid options · `130` interrupted with Ctrl-C.
+
+**Ctrl-C:** Pressed once, files in flight are still converted to completion and no new ones are started. In the default mode this can take a few minutes. A second Ctrl-C aborts the files in flight at once; their originals stay untouched.
 
 ## When things go wrong
 

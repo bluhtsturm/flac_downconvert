@@ -36,6 +36,7 @@ import concurrent.futures
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -253,14 +254,53 @@ class Tools:
     resampler: str = "soxr"    # soxr | swr
 
 
-def run(cmd, **kw):
-    return subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        **kw,
-    )
+# Eigene Prozessgruppe: Strg-C im Terminal erreicht sonst auch ffmpeg und flac
+# und reisst die Dateien mit, die noch fertig werden sollen.
+OWN_GROUP = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+             if os.name == "nt" else {"start_new_session": True})
+ACTIVE = set()
+ABORT = threading.Event()
+
+
+class Aborted(Exception):
+    """Zweites Strg-C: laufende Datei verwerfen."""
+
+
+def terminate(p):
+    """Beendet p samt Kindprozessen, falls ffmpeg ein Wrapper-Skript ist."""
+    if p.poll() is None:
+        try:
+            if os.name == "nt":
+                p.terminate()
+            else:
+                os.killpg(p.pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def run(cmd):
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, **OWN_GROUP) as p:
+        ACTIVE.add(p)
+        try:
+            if ABORT.is_set():
+                terminate(p)
+            out, err = p.communicate()
+        except BaseException:
+            p.kill()
+            raise
+        finally:
+            ACTIVE.discard(p)
+    if ABORT.is_set():
+        raise Aborted
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def abort_running():
+    """Beendet laufende Werkzeuge; run() wirft dann in den Workern Aborted."""
+    ABORT.set()
+    for p in list(ACTIVE):
+        terminate(p)
 
 
 def locate_tools(args) -> Tools:
@@ -617,6 +657,8 @@ def convert_one(src: Path, tools: Tools, args) -> Result:
             extra.append(f"Backup {bak.name}")
         return Result(src, "converted", plan + (" | " + ", ".join(extra) if extra else ""))
 
+    except Aborted:
+        return Result(src, "aborted", "abgebrochen, Original unberuehrt")
     except FlacError as e:
         return Result(src, "error", str(e))
     except Exception as e:
@@ -837,9 +879,19 @@ def convert_all(files, missing, tools: Tools, args) -> int:
         interrupted = True
         STOP.set()
         print("\nAbbruch angefordert - laufende Dateien werden noch zu Ende "
-              "gebracht, danach wird gestoppt.", file=sys.stderr)
+              "gebracht, danach wird gestoppt. Nochmal Strg-C bricht sie sofort ab.",
+              file=sys.stderr)
     finally:
-        ex.shutdown(wait=True)
+        while True:
+            try:
+                ex.shutdown(wait=True)
+                break
+            except KeyboardInterrupt:
+                interrupted = True
+                STOP.set()
+                abort_running()
+                print("\nLaufende Dateien werden abgebrochen, ihre Originale bleiben "
+                      "unberuehrt.", file=sys.stderr)
 
     # Nach einem Abbruch fehlen noch die Dateien, die waehrend des Wartens
     # fertig wurden. Gezaehlt wird am Ende aus den Futures selbst, damit ein
