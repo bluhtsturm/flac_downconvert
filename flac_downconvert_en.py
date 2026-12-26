@@ -10,7 +10,8 @@ Target format:
     Anything at or below 48 kHz is left alone. Never upsamples.
 
 Per file:
-  1. Read STREAMINFO straight from the file (no ffprobe needed)
+  1. Read STREAMINFO straight from the file (no ffprobe needed) and check
+     the source with flac -t; damaged files are left untouched
   2. If resampling: measure the peak of the resampled signal and, if it
      exceeds 0 dBFS, attenuate by exactly enough to avoid clipping
   3. ffmpeg (soxr, else swr) -> 16-bit WAV, RF64 beyond 4 GB, with dither
@@ -19,7 +20,8 @@ Per file:
      sample rate is unchanged) CUESHEET byte for byte from the original
   6. flac -t as an integrity check
   7. Move the original to *.flac.bak, put the new file in its place,
-     restore mtime and permissions
+     restore mtime and permissions. If the source changed or a backup
+     appeared in the meantime, nothing is swapped
 
 Requirements: ffmpeg and flac on PATH. Otherwise just Python >= 3.8.
 Runs on Linux, macOS and Windows.
@@ -201,17 +203,18 @@ def assemble_blocks(enc: FlacFile, src: FlacFile, keep_cuesheet: bool,
     if seek is not None:
         out.append(seek)
 
-    enc_vc = enc.first(BLOCK_VORBIS_COMMENT)
-    vendor = parse_vorbis_comment(enc_vc.data)[0] if enc_vc else b"reference libFLAC"
-
+    # No tags in the original: use the encoder's (empty) block.
     src_vc = src.first(BLOCK_VORBIS_COMMENT)
-    items = list(parse_vorbis_comment(src_vc.data)[1]) if src_vc else []
+    vc = src_vc or enc.first(BLOCK_VORBIS_COMMENT)
     dropped_rg = 0
-    if drop_rg:
-        before = len(items)
-        items = [i for i in items if not is_replaygain(i)]
-        dropped_rg = before - len(items)
-    out.append(MetaBlock(BLOCK_VORBIS_COMMENT, build_vorbis_comment(vendor, items)))
+    if drop_rg and src_vc is not None:
+        vendor, items = parse_vorbis_comment(src_vc.data)
+        kept = [i for i in items if not is_replaygain(i)]
+        dropped_rg = len(items) - len(kept)
+        if dropped_rg:
+            vc = MetaBlock(BLOCK_VORBIS_COMMENT, build_vorbis_comment(vendor, kept))
+    if vc is not None:
+        out.append(vc)
 
     out.extend(src.all_of(BLOCK_APPLICATION))
     if keep_cuesheet:
@@ -334,11 +337,17 @@ def aresample(engine: str, rate: int, osf: str, dither: str = None) -> str:
     return "aresample=" + ":".join(opts)
 
 
-PEAK_RE = re.compile(r"Peak level dB:\s*(-?inf|-?\d+(?:\.\d+)?)", re.IGNORECASE)
+# Only lines from the filter itself: ffmpeg also prints tags and file names to
+# stderr, and a title must not pass for a measurement.
+PEAK_RE = re.compile(
+    r"^\[Parsed_astats_\d+ @ [^\]]*\] Peak level dB:\s*(-inf|-?\d+(?:\.\d+)?)",
+    re.MULTILINE,
+)
 
 
 def measure_peak_db(tools: Tools, src: Path, rate: int):
-    """Peak of the resampled float signal in dBFS, or None on failure.
+    """Peak of the resampled float signal in dBFS (-inf for silence), or
+    None on failure.
 
     Resampling produces intersample overshoot; a signal peaking at
     0 dBFS can land well above that afterwards and clip on quantisation.
@@ -348,19 +357,14 @@ def measure_peak_db(tools: Tools, src: Path, rate: int):
         + ",astats=measure_perchannel=none:measure_overall=Peak_level"
     )
     r = run([
-        tools.ffmpeg, "-v", "info", "-hide_banner", "-nostdin",
-        "-i", str(src), "-map", "0:a:0", "-vn",
+        tools.ffmpeg, "-v", "info", "-hide_banner", "-nostdin", "-nostats",
+        "-i", os.path.abspath(src), "-map", "0:a:0", "-vn",
         "-af", chain, "-f", "null", "-",
     ])
     if r.returncode != 0:
         return None
-    peaks = []
-    for m in PEAK_RE.finditer(r.stderr.decode("utf-8", "replace")):
-        v = m.group(1).lower()
-        if "inf" in v:
-            continue
-        peaks.append(float(v))
-    return max(peaks) if peaks else None
+    peaks = PEAK_RE.findall(r.stderr.decode("utf-8", "replace"))
+    return float(peaks[-1]) if peaks else None
 
 
 # --------------------------------------------------------------------------
@@ -373,9 +377,9 @@ LOG_HANDLE = None
 STOP = threading.Event()
 
 
-def emit(msg: str):
+def emit(msg: str, stream=None):
     with PRINT_LOCK:
-        print(msg, flush=True)
+        print(msg, file=stream or sys.stdout, flush=True)
     if LOG_HANDLE is not None:
         with LOG_LOCK:
             LOG_HANDLE.write(msg + "\n")
@@ -391,6 +395,72 @@ class Result:
     path: Path
     status: str          # converted | skipped | dryrun | error | aborted
     detail: str = ""
+
+
+def backup_path(src: Path, suffix: str) -> Path:
+    return src.with_name(src.name + suffix)
+
+
+def same_version(path: Path, st: os.stat_result, sf: FlacFile) -> bool:
+    """True if path is still the version that was read at the start.
+
+    Size and mtime are not enough: taggers often write into the padding and
+    restore the mtime. So compare the metadata as well; STREAMINFO contains
+    the MD5 of the audio. Inode numbers are not stable on FAT and on some
+    network shares and are left out.
+    """
+    try:
+        now = path.stat()
+        return ((now.st_size, now.st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+                and read_flac(path) == sf)
+    except (OSError, FlacError):
+        return False
+
+
+def rename_new(a: Path, b: Path):
+    """Rename a to b but never replace anything: FileExistsError if b
+    already exists. On POSIX, rename() overwrites silently, so the name is
+    first claimed exclusively with an empty file."""
+    if os.name == "nt":
+        os.rename(a, b)
+        return
+    os.close(os.open(b, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    try:
+        os.replace(a, b)
+    except BaseException:
+        os.unlink(b)
+        raise
+
+
+def swap_in(new: Path, src: Path, bak: Path, st: os.stat_result,
+            sf: FlacFile, force: bool):
+    """Move src to bak and new to src.
+
+    An existing backup is only replaced with force, someone else's version
+    of src never. The check after the move is the one that counts: only then
+    is it certain which file actually ended up as the backup.
+    """
+    changed = "source changed during conversion, not replaced"
+    if not same_version(src, st, sf):
+        raise FlacError(changed)
+    if force:
+        os.replace(src, bak)
+    else:
+        try:
+            rename_new(src, bak)
+        except FileExistsError:
+            raise FlacError(f"a backup appeared in the meantime: {bak.name}, "
+                            "original untouched")
+    try:
+        if not same_version(bak, st, sf):
+            raise FlacError(changed)
+        rename_new(new, src)
+    except Exception as e:
+        try:
+            rename_new(bak, src)            # roll back
+        except OSError:
+            raise FlacError(f"{e}; the original is at {bak.name}")
+        raise
 
 
 def convert_one(src: Path, tools: Tools, args) -> Result:
@@ -420,59 +490,81 @@ def convert_one(src: Path, tools: Tools, args) -> Result:
     plan = f"{si.bits}bit/{si.sample_rate}Hz -> 16bit/{tr}Hz"
 
     # Report collisions early rather than after minutes of encoding.
-    bak = src.with_name(src.name + args.backup_suffix)
-    if bak.exists() and not args.force:
+    bak = backup_path(src, args.backup_suffix)
+    if os.path.lexists(bak) and not args.force:
         return Result(src, "error",
                       f"backup already exists: {bak.name} "
                       f"(use --force to overwrite)")
+    if bak.exists() and bak.samefile(src):
+        return Result(src, "error",
+                      f"backup {bak.name} and source are the same file")
 
     if args.dry_run:
         return Result(src, "dryrun", plan)
 
-    tmp_dir = Path(args.temp_dir) if args.temp_dir else None
-    wav_fd, wav_name = tempfile.mkstemp(suffix=".wav", prefix="flacdc_",
-                                        dir=str(tmp_dir) if tmp_dir else None)
-    os.close(wav_fd)
-    wav = Path(wav_name)
-    enc_tmp = src.with_name(src.name + ".enc.tmp")
-    fin_tmp = src.with_name(src.name + ".new.tmp")
+    # Only files created here, and only those are cleaned up in finally.
+    work = []
+
+    def new_temp(directory, suffix: str) -> Path:
+        fd, name = tempfile.mkstemp(suffix=suffix, prefix="flacdc_", dir=directory)
+        os.close(fd)
+        work.append(Path(name))
+        return work[-1]
+
+    # Absolute, or flac takes "- Intro.flac" for an option and ffmpeg takes
+    # "01: Intro.flac" for a protocol.
+    src_arg = os.path.abspath(src)
 
     gain_db = 0.0
     try:
-        # --- 1. Peak measurement, only when resampling -------------------
+        wav = new_temp(args.temp_dir or None, ".wav")
+        enc_tmp = new_temp(src.parent, ".enc.tmp")
+        fin_tmp = new_temp(src.parent, ".new.tmp")
+
+        # --- 1. Check the source -----------------------------------------
+        # ffmpeg skips damaged frames and still exits with code 0, even
+        # with -xerror. The result would be a shortened recording.
+        r = run([tools.flac, "-t", "-s", src_arg])
+        if r.returncode != 0:
+            return Result(src, "error", "source fails flac -t, "
+                          "original untouched: " + tool_err(r))
+
+        # --- 2. Peak measurement, only when resampling -------------------
         if need_rate:
             peak = measure_peak_db(tools, src, tr)
             if peak is None:
-                emit(f"  ! {src.name}: peak measurement failed, no guard")
-            elif peak > 0.0:
+                # Without a value clipping is possible, so do not guess.
+                return Result(src, "error",
+                              "peak measurement failed, original untouched")
+            if peak > 0.0:
                 gain_db = -(peak + 0.05)
                 emit(f"  ~ {src.name}: peak {peak:+.2f} dBFS after resampling, "
                      f"attenuating by {gain_db:.2f} dB")
 
-        # --- 2. ffmpeg -> 16-bit WAV -------------------------------------
+        # --- 3. ffmpeg -> 16-bit WAV -------------------------------------
         chain = []
         if gain_db != 0.0:
             chain.append(f"volume={gain_db:.4f}dB")
         chain.append(aresample(tools.resampler, tr, "s16", args.dither))
         r = run([
             tools.ffmpeg, "-v", "error", "-hide_banner", "-nostdin", "-y",
-            "-i", str(src), "-map", "0:a:0", "-vn", "-map_metadata", "-1",
+            "-i", src_arg, "-map", "0:a:0", "-vn", "-map_metadata", "-1",
             "-af", ",".join(chain),
             "-c:a", "pcm_s16le", "-rf64", "auto", "-f", "wav", str(wav),
         ])
         if r.returncode != 0:
-            return Result(src, "error", "ffmpeg: " + short_err(r.stderr))
+            return Result(src, "error", "ffmpeg: " + tool_err(r))
 
-        # --- 3. flac encoder ---------------------------------------------
+        # --- 4. flac encoder ---------------------------------------------
         cmd = [tools.flac, "-s", "-f", "--verify", "--no-padding", "-8"]
         if not args.fast:
             cmd += ["--exhaustive-model-search", "--qlp-coeff-precision-search"]
         cmd += ["-o", str(enc_tmp), str(wav)]
         r = run(cmd)
         if r.returncode != 0:
-            return Result(src, "error", "flac: " + short_err(r.stderr))
+            return Result(src, "error", "flac: " + tool_err(r))
 
-        # --- 4. Carry over metadata --------------------------------------
+        # --- 5. Carry over metadata --------------------------------------
         ef = read_flac(enc_tmp)
         drop_rg = (gain_db != 0.0) and not args.keep_replaygain
         blocks, dropped = assemble_blocks(
@@ -480,7 +572,7 @@ def convert_one(src: Path, tools: Tools, args) -> Result:
         )
         write_flac_with_blocks(enc_tmp, fin_tmp, blocks, ef.audio_offset)
 
-        # --- 5. Verification ---------------------------------------------
+        # --- 6. Verification ---------------------------------------------
         ns = read_flac(fin_tmp).streaminfo
         expected = round(si.total_samples * tr / si.sample_rate) if si.total_samples else 0
         problems = []
@@ -498,28 +590,16 @@ def convert_one(src: Path, tools: Tools, args) -> Result:
         if run([tools.flac, "-t", "-s", str(fin_tmp)]).returncode != 0:
             return Result(src, "error", "flac -t failed, original untouched")
 
-        # --- 6. Swap in, keeping a backup --------------------------------
-        if bak.exists():
-            bak.unlink()            # only reachable with --force
-        os.replace(str(src), str(bak))
+        # --- 7. Swap in, keeping a backup --------------------------------
+        # Set attributes first: mkstemp creates files with mode 0600, and
+        # this way the new file is complete the moment it appears.
         try:
-            os.replace(str(fin_tmp), str(src))
-        except OSError:
-            os.replace(str(bak), str(src))       # roll back
-            raise
-
-        try:
-            os.utime(src, (st.st_atime, st.st_mtime))
+            os.utime(fin_tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
             if os.name != "nt":
-                os.chmod(src, st.st_mode & 0o7777)
+                os.chmod(fin_tmp, st.st_mode & 0o7777)
         except OSError:
             pass
-
-        if args.no_backup:
-            try:
-                bak.unlink()
-            except OSError:
-                pass
+        swap_in(fin_tmp, src, bak, st, sf, args.force)
 
         extra = []
         pics = len(sf.all_of(BLOCK_PICTURE))
@@ -527,19 +607,26 @@ def convert_one(src: Path, tools: Tools, args) -> Result:
             extra.append(f"{pics} picture(s)")
         if dropped:
             extra.append(f"{dropped} ReplayGain tag(s) dropped")
-        if not args.no_backup:
+        if args.no_backup:
+            try:
+                bak.unlink()
+            except OSError as e:
+                extra.append(f"WARNING: backup not deleted: {bak} "
+                             f"({e.strerror or e})")
+        else:
             extra.append(f"backup {bak.name}")
         return Result(src, "converted", plan + (" | " + ", ".join(extra) if extra else ""))
 
+    except FlacError as e:
+        return Result(src, "error", str(e))
     except Exception as e:
         return Result(src, "error", f"{type(e).__name__}: {e}")
     finally:
-        for p in (wav, enc_tmp, fin_tmp):
+        for p in work:
             try:
-                if p.exists():
-                    p.unlink()
+                p.unlink()
             except OSError:
-                pass
+                pass                # fin_tmp is already gone after the swap
 
 
 def short_err(raw: bytes, limit: int = 300) -> str:
@@ -548,12 +635,51 @@ def short_err(raw: bytes, limit: int = 300) -> str:
     return txt[:limit]
 
 
+def tool_err(r) -> str:
+    return short_err(r.stderr) or f"exit code {r.returncode}"
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
+def valid_suffix(value: str) -> str:
+    """argparse type for --backup-suffix. Only allows what is certain to give
+    a different file name and keeps backups distinguishable from originals."""
+    if ".flac".endswith(value.lower()):             # also true for ""
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is empty or part of '.flac'")
+    if any(c in value for c in "/\\\0"):
+        raise argparse.ArgumentTypeError(f"{value!r} contains a path separator")
+    if value[-1] in ". ":
+        raise argparse.ArgumentTypeError(
+            f"{value!r} ends in a dot or space, which Windows strips")
+    return value
+
+
+def log_conflict(log: str, paths, suffix: str) -> str:
+    """Reason why log must not be written to, else "". The log is opened for
+    appending and would damage an audio file or a backup."""
+    if os.path.isfile(log):
+        with open(log, "rb") as f:
+            if f.read(4) == b"fLaC":
+                return "is a FLAC file"
+
+    def key(p):
+        return os.path.normcase(os.path.realpath(p))
+
+    log_key, log_exists = key(log), os.path.exists(log)
+    for src in paths:
+        for p in (src, backup_path(src, suffix)):
+            if key(p) == log_key or (log_exists and os.path.exists(p)
+                                     and os.path.samefile(p, log)):
+                return f"is also an input or a backup ({p})"
+    return ""
+
+
 def collect_files(paths, backup_suffix: str):
-    files = []
+    """-> (files found, input paths that do not exist)"""
+    files, missing = [], []
     for p in paths:
         p = Path(p)
         if p.is_dir():
@@ -566,7 +692,7 @@ def collect_files(paths, backup_suffix: str):
         elif p.is_file():
             files.append(p)
         else:
-            print(f"WARNING: {p} does not exist - skipped", file=sys.stderr)
+            missing.append(p)
     seen, uniq = set(), []
     for f in files:
         try:
@@ -576,7 +702,7 @@ def collect_files(paths, backup_suffix: str):
         if k not in seen:
             seen.add(k)
             uniq.append(f)
-    return uniq
+    return uniq, missing
 
 
 def build_parser():
@@ -606,7 +732,7 @@ def build_parser():
                     help="use -8 instead of -8 -e -p (much faster, ~0.5%% larger)")
     ap.add_argument("--no-backup", action="store_true",
                     help="delete the backup again after a successful swap")
-    ap.add_argument("--backup-suffix", default=".bak",
+    ap.add_argument("--backup-suffix", default=".bak", type=valid_suffix,
                     help="suffix for the backup (default: .bak)")
     ap.add_argument("--force", action="store_true",
                     help="overwrite existing backups")
@@ -631,17 +757,32 @@ def main():
         except (AttributeError, ValueError):
             pass
 
-    args = build_parser().parse_args()
+    ap = build_parser()
+    args = ap.parse_args()
     tools = locate_tools(args)
 
-    files = collect_files(args.paths, args.backup_suffix)
-    if not files:
-        print("No FLAC files found.")
-        return 0
+    files, missing = collect_files(args.paths, args.backup_suffix)
 
     global LOG_HANDLE
     if args.log:
+        conflict = log_conflict(args.log, files + missing, args.backup_suffix)
+        if conflict:
+            ap.error(f"--log {args.log} {conflict}")
         LOG_HANDLE = open(args.log, "a", encoding="utf-8")
+    try:
+        return convert_all(files, missing, tools, args)
+    finally:
+        if LOG_HANDLE is not None:
+            LOG_HANDLE.close()
+            LOG_HANDLE = None
+
+
+def convert_all(files, missing, tools: Tools, args) -> int:
+    for p in missing:
+        emit(f"WARNING: {p} does not exist - skipped", sys.stderr)
+    if not files:
+        print("No FLAC files found.")
+        return 1 if missing else 0
 
     jobs = args.jobs if args.jobs > 0 else min(4, os.cpu_count() or 1)
     mode = "-8" if args.fast else "-8 -e -p"
@@ -663,26 +804,35 @@ def main():
             return 1
     print()
 
-    counts = {"converted": 0, "skipped": 0, "dryrun": 0, "error": 0, "aborted": 0}
     tags = {"converted": "OK  ", "skipped": "--  ", "dryrun": "DRY ",
             "error": "FAIL", "aborted": "ABRT"}
     total = len(files)
     width = len(str(total))
-    done = 0
     interrupted = False
+    futures, source, reported = [], {}, set()
+
+    def outcome(fut) -> Result:
+        try:
+            return fut.result()
+        except Exception as e:                           # should never happen
+            return Result(source[fut], "error",
+                          f"unexpected: {type(e).__name__}: {e}")
+
+    def report(fut):
+        res = outcome(fut)
+        if res.status != "aborted":         # only counted, not listed one by one
+            emit(f"[{len(reported) + 1:>{width}}/{total}] {tags[res.status]} "
+                 f"{res.path} - {res.detail}")
+        reported.add(fut)
 
     ex = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
-        futures = [ex.submit(convert_one, f, tools, args) for f in files]
+        for f in files:
+            fut = ex.submit(convert_one, f, tools, args)
+            source[fut] = f
+            futures.append(fut)
         for fut in concurrent.futures.as_completed(futures):
-            try:
-                res = fut.result()
-            except Exception as e:                       # should never happen
-                res = Result(Path("?"), "error", f"unexpected: {e}")
-            done += 1
-            counts[res.status] += 1
-            emit(f"[{done:>{width}}/{total}] {tags[res.status]} "
-                 f"{res.path} - {res.detail}")
+            report(fut)
     except KeyboardInterrupt:
         interrupted = True
         STOP.set()
@@ -690,8 +840,18 @@ def main():
               "finished, then the run stops.", file=sys.stderr)
     finally:
         ex.shutdown(wait=True)
-        if LOG_HANDLE:
-            LOG_HANDLE.close()
+
+    # After an interrupt, files that finished while waiting are still missing.
+    # Counting is done from the futures themselves at the end, so a Ctrl-C at
+    # any point neither loses nor double-counts anything.
+    for fut in futures:
+        if fut not in reported:
+            report(fut)
+    counts = dict.fromkeys(tags, 0)
+    for fut in futures:
+        counts[outcome(fut).status] += 1
+    counts["aborted"] += total - len(futures)
+    counts["error"] += len(missing)
 
     print()
     print(f"Converted: {counts['converted']}   "
