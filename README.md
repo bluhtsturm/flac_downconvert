@@ -30,23 +30,23 @@ Alles bei 48 kHz oder darunter behält seine Rate. Es wird **niemals hochgerechn
 
 **Ablauf pro Datei:**
 
-1. `STREAMINFO` direkt aus der Datei lesen — kein `ffprobe`-Aufruf, keine Rateraffäre über Sample-Formate.
-2. Wird resampelt, misst ein Vorlauf den Peak des *resampelten* Signals. Liegt er über 0 dBFS, senkt das Skript exakt so weit ab, dass nichts clippt.
+1. `STREAMINFO` direkt aus der Datei lesen — kein `ffprobe`-Aufruf, keine Rateraffäre über Sample-Formate. Danach prüft `flac -t` die Quelle; beschädigte Dateien werden als Fehler gemeldet und bleiben unangetastet.
+2. Wird resampelt, misst ein Vorlauf den Peak des *resampelten* Signals. Liegt er über 0 dBFS, senkt das Skript exakt so weit ab, dass nichts clippt. Schlägt die Messung fehl, wird die Datei nicht konvertiert.
 3. ffmpeg rechnet nach 16-Bit-WAV (RF64 jenseits von 4 GB), mit soxr oder als Fallback swr, plus TPDF-Dither mit Hochpass.
 4. Die lokale `flac`-Binary enkodiert mit `-8 -e -p` und `--verify`.
 5. `VORBIS_COMMENT`, `PICTURE` und `APPLICATION` werden byte-identisch aus dem Original übernommen. `CUESHEET` nur dann, wenn die Samplerate gleich bleibt — Cuesheet-Offsets sind Sample-Positionen und wären nach dem Resampling falsch.
 6. `flac -t` prüft den MD5 des dekodierten Streams.
 7. Erst danach wandert das Original nach `*.flac.bak` und die neue Datei an seine Stelle. mtime und Rechte bleiben erhalten.
 
-Das Original wird also erst angefasst, wenn das Ergebnis vollständig verifiziert vorliegt.
+Das Original wird also erst angefasst, wenn das Ergebnis vollständig verifiziert vorliegt. Hat ein anderes Programm die Quelle inzwischen geändert oder ist ein Backup entstanden, tauscht das Skript nicht und meldet einen Fehler.
 
 ## Installation
 
 Es gibt nichts zu installieren außer den beiden externen Werkzeugen. Das Skript ist eine einzelne Datei und braucht keine Python-Pakete.
 
 ```bash
-git clone https://github.com/bluhtsturm/flac-downconvert.git
-cd flac-downconvert
+git clone https://github.com/bluhtsturm/flac_downconvert.git
+cd flac_downconvert
 chmod +x flac_downconvert_de.py
 ```
 
@@ -91,14 +91,16 @@ Ein zweiter Lauf über denselben Ordner ist gefahrlos: alles bereits Konvertiert
 | `--resampler {auto,soxr,swr}` | Engine. `auto` nimmt soxr, wenn vorhanden |
 | `--fast` | nur `-8` statt `-8 -e -p` |
 | `--no-backup` | Sicherung nach erfolgreichem Tausch löschen |
-| `--backup-suffix SUFFIX` | Suffix der Sicherung (Default `.bak`) |
+| `--backup-suffix SUFFIX` | Suffix der Sicherung (Default `.bak`). Nicht leer, kein Teil von `.flac`, ohne Pfadtrenner |
 | `--force` | vorhandene Sicherungen überschreiben |
 | `--keep-replaygain` | ReplayGain-Tags auch nach Absenkung behalten |
 | `--temp-dir PFAD` | Ablage der WAV-Zwischendatei |
-| `--log DATEI` | Ausgabe zusätzlich in eine Datei schreiben |
+| `--log DATEI` | Ausgabe zusätzlich in eine Datei schreiben. FLAC-Dateien, Eingaben und Sicherungen werden als Ziel abgelehnt |
 | `--ffmpeg PFAD`, `--flac PFAD` | Binaries explizit angeben |
 
-**Exit-Codes:** `0` alles gut · `1` mindestens ein Fehler oder Abbruch an der Rückfrage · `130` mit Strg-C abgebrochen.
+**Exit-Codes:** `0` alles gut · `1` mindestens ein Fehler, ein nicht vorhandener Eingabepfad oder Abbruch an der Rückfrage · `2` ungültige Optionen · `130` mit Strg-C abgebrochen.
+
+**Strg-C:** Einmal gedrückt, werden laufende Dateien noch fertig konvertiert und keine neuen begonnen. Im Standardmodus kann das einige Minuten dauern. Ein zweites Strg-C bricht die laufenden Dateien sofort ab; ihre Originale bleiben unberührt.
 
 ## Wenn etwas schiefgeht
 
@@ -114,7 +116,7 @@ Alles zurückrollen:
 find ~/Musik -name '*.flac.bak' -exec sh -c 'mv "$1" "${1%.bak}"' _ {} \;
 ```
 
-**Was, wenn der Rechner mitten im Lauf abstürzt?** Die neue Datei entsteht immer erst vollständig als `*.new.tmp` im Zielverzeichnis. Der eigentliche Tausch besteht aus zwei `rename()`-Aufrufen auf demselben Dateisystem und ist damit atomar. Liegen gebliebene `*.enc.tmp` oder `*.new.tmp` sind Müll und können gelöscht werden; das Original ist entweder noch da oder liegt als `.bak` vor.
+**Was, wenn der Rechner mitten im Lauf abstürzt?** Die neue Datei entsteht immer erst vollständig als `flacdc_*.new.tmp` im Zielverzeichnis. Der eigentliche Tausch besteht aus zwei kurz aufeinanderfolgenden `rename()`-Aufrufen auf demselben Dateisystem. Trifft der Absturz genau dazwischen, liegt das Original als `.bak` vor, und an seinem Platz fehlt die Datei oder ist 0 Byte groß; das Zurückrollen oben behebt das. In jedem anderen Fall ist das Original noch da. Liegen gebliebene `flacdc_*.enc.tmp`, `flacdc_*.new.tmp` und `flacdc_*.wav` (im Temp-Ordner) sind Müll und können gelöscht werden.
 
 ## Details, die vielleicht interessieren
 
@@ -133,7 +135,17 @@ find ~/Musik -name '*.flac.bak' -exec sh -c 'mv "$1" "${1%.bak}"' _ {} \;
 - Es wird immer der erste Audiostream verarbeitet. FLAC-Dateien mit mehreren Audiostreams sind exotisch, würden aber auf einen reduziert.
 - `SEEKTABLE` kommt vom Encoder, nicht aus dem Original — anders geht es nicht, die Offsets beziehen sich auf die neuen Frames.
 - Der `encoder=`-Tag des Originals bleibt im Vorbis-Comment stehen. Das ist Absicht: das Skript kopiert Tags, es kuratiert sie nicht.
+- Quellen müssen `flac -t` bestehen. Das betrifft auch Dateien mit angehängtem ID3v1-Tag, die viele Player klaglos abspielen; sie müssen vorher bereinigt werden.
+- Enthält eine Quelle weder Samplezahl noch MD5 und endet sie exakt an einer Frame-Grenze zu früh, ist das nicht erkennbar.
 - Auf Netzlaufwerken (SMB, NFS) ist `rename()` je nach Server nicht garantiert atomar.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+Braucht `ffmpeg` und `flac` im `PATH` und arbeitet nur mit künstlich erzeugten Dateien in temporären Ordnern.
 
 ## Lizenz
 
@@ -163,23 +175,23 @@ Anything at or below 48 kHz keeps its rate. It **never upsamples** — turning a
 
 **Per file:**
 
-1. Read `STREAMINFO` straight from the file — no `ffprobe` call, no guessing from sample formats.
-2. When resampling, a first pass measures the peak of the *resampled* signal. If it exceeds 0 dBFS, the script attenuates by exactly enough to avoid clipping.
+1. Read `STREAMINFO` straight from the file — no `ffprobe` call, no guessing from sample formats. `flac -t` then checks the source; damaged files are reported as errors and left untouched.
+2. When resampling, a first pass measures the peak of the *resampled* signal. If it exceeds 0 dBFS, the script attenuates by exactly enough to avoid clipping. If the measurement fails, the file is not converted.
 3. ffmpeg renders to 16-bit WAV (RF64 beyond 4 GB) using soxr, or swr as a fallback, with high-pass TPDF dithering.
 4. The local `flac` binary encodes with `-8 -e -p` and `--verify`.
 5. `VORBIS_COMMENT`, `PICTURE` and `APPLICATION` are carried over byte for byte from the original. `CUESHEET` only when the sample rate is unchanged — cuesheet offsets are sample positions and would be wrong after resampling.
 6. `flac -t` checks the MD5 of the decoded stream.
 7. Only then does the original move to `*.flac.bak` and the new file take its place. mtime and permissions are preserved.
 
-In other words, the original is not touched until a fully verified result exists.
+In other words, the original is not touched until a fully verified result exists. If another program changed the source in the meantime, or a backup appeared, the script does not swap and reports an error.
 
 ## Installation
 
 There is nothing to install beyond the two external tools. The script is a single file and needs no Python packages.
 
 ```bash
-git clone https://github.com/bluhtsturm/flac-downconvert.git
-cd flac-downconvert
+git clone https://github.com/bluhtsturm/flac_downconvert.git
+cd flac_downconvert
 chmod +x flac_downconvert_en.py
 ```
 
@@ -224,14 +236,16 @@ Running it twice over the same folder is safe: anything already converted is rep
 | `--resampler {auto,soxr,swr}` | engine. `auto` picks soxr when available |
 | `--fast` | use `-8` instead of `-8 -e -p` |
 | `--no-backup` | delete the backup after a successful swap |
-| `--backup-suffix SUFFIX` | suffix for the backup (default `.bak`) |
+| `--backup-suffix SUFFIX` | suffix for the backup (default `.bak`). Not empty, not part of `.flac`, no path separators |
 | `--force` | overwrite existing backups |
 | `--keep-replaygain` | keep ReplayGain tags even after attenuation |
 | `--temp-dir PATH` | where to put the intermediate WAV |
-| `--log FILE` | also write output to a file |
+| `--log FILE` | also write output to a file. FLAC files, inputs and backups are rejected as a target |
 | `--ffmpeg PATH`, `--flac PATH` | point at specific binaries |
 
-**Exit codes:** `0` all good · `1` at least one error, or declined at the prompt · `130` interrupted with Ctrl-C.
+**Exit codes:** `0` all good · `1` at least one error, a missing input path, or declined at the prompt · `2` invalid options · `130` interrupted with Ctrl-C.
+
+**Ctrl-C:** Pressed once, files in flight are still converted to completion and no new ones are started. In the default mode this can take a few minutes. A second Ctrl-C aborts the files in flight at once; their originals stay untouched.
 
 ## When things go wrong
 
@@ -247,7 +261,7 @@ Roll everything back:
 find ~/Music -name '*.flac.bak' -exec sh -c 'mv "$1" "${1%.bak}"' _ {} \;
 ```
 
-**What if the machine dies mid-run?** The new file is always built to completion as `*.new.tmp` in the target directory first. The swap itself is two `rename()` calls on the same filesystem, which is atomic. Leftover `*.enc.tmp` or `*.new.tmp` files are garbage and can be deleted; the original is either still in place or sitting there as `.bak`.
+**What if the machine dies mid-run?** The new file is always built to completion as `flacdc_*.new.tmp` in the target directory first. The swap itself is two `rename()` calls in quick succession on the same filesystem. If the crash hits exactly between them, the original is sitting there as `.bak` and its old place is empty or holds a 0-byte file; the rollback above fixes that. In every other case the original is still in place. Leftover `flacdc_*.enc.tmp`, `flacdc_*.new.tmp` and `flacdc_*.wav` (in the temp directory) are garbage and can be deleted.
 
 ## Details you may care about
 
@@ -266,7 +280,17 @@ find ~/Music -name '*.flac.bak' -exec sh -c 'mv "$1" "${1%.bak}"' _ {} \;
 - Only the first audio stream is processed. FLAC files with several audio streams are exotic, but would be reduced to one.
 - `SEEKTABLE` comes from the encoder rather than the original — it has to, since the offsets refer to the new frames.
 - The original's `encoder=` tag stays in the Vorbis comment. That is deliberate: the script copies tags, it does not curate them.
+- Sources have to pass `flac -t`. This includes files with an appended ID3v1 tag, which many players accept without complaint; they need to be cleaned up first.
+- If a source carries neither a sample count nor an MD5 and is cut off exactly at a frame boundary, that cannot be detected.
 - On network shares (SMB, NFS), `rename()` is not guaranteed atomic depending on the server.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+Needs `ffmpeg` and `flac` on `PATH` and only uses synthetic files in temporary directories.
 
 ## License
 
